@@ -122,10 +122,26 @@ export async function load(): Promise<Ledger> {
 
 export async function save(ledger: Ledger): Promise<void> {
   let next: Ledger = { ...ledger, syncMode: "local" };
-  if (typeof navigator === "undefined" || navigator.onLine) {
-    if (ledger.txns.length === 0 && ledger.customer === 100000 && ledger.merchant === 0) {
-      const response = await fetch("/api/ledger/reset", { method: "POST" }).catch(() => null);
-      if (response?.ok) next = { ...next, syncMode: "synced" };
+  if (ledger.txns.length === 0 && ledger.customer === 100000 && ledger.merchant === 0) {
+    if (typeof navigator === "undefined" || navigator.onLine) {
+      let response: Response;
+      try {
+        response = await fetch("/api/ledger/reset", { method: "POST" });
+      } catch {
+        throw new Error("Could not reach Supabase. The demo wallet was not reset.");
+      }
+
+      const result = await response.json().catch(() => null) as {
+        error?: string;
+        customer?: number;
+        merchant?: number;
+      } | null;
+
+      if (!response.ok || result?.customer !== 100000 || result?.merchant !== 0) {
+        throw new Error(result?.error ?? "Supabase could not reset the demo wallet. Please try again.");
+      }
+
+      next = { ...next, syncMode: "synced" };
     }
   }
   await writeLocalState(next);
