@@ -1,7 +1,9 @@
+import { createClient } from "@supabase/supabase-js";
+
 export type Role = "customer" | "merchant";
 export type Request = { v: 1; id: string; merchant: string; paise: number; expires: number };
-export type Txn = Request & { at: number; status: "completed"; syncStatus: "pending" };
-export type Ledger = { customer: number; merchant: number; txns: Txn[] };
+export type Txn = Request & { at: number; status: "completed"; syncStatus: "pending" | "synced" };
+export type Ledger = { customer: number; merchant: number; txns: Txn[]; syncMode?: "synced" | "local" };
 
 const DB_NAME = "offlinepay-local";
 const DB_VERSION = 1;
@@ -9,7 +11,7 @@ const STORE = "state";
 const STATE_KEY = "demo-ledger";
 const LEGACY_KEY = "offlinepay-demo";
 
-export const fresh = (): Ledger => ({ customer: 100000, merchant: 0, txns: [] });
+export const fresh = (): Ledger => ({ customer: 100000, merchant: 0, txns: [], syncMode: "local" });
 export const inr = (p: number) => (p / 100).toLocaleString("en-IN", { style: "currency", currency: "INR" });
 
 function openDB(): Promise<IDBDatabase> {
@@ -33,26 +35,7 @@ function readState(db: IDBDatabase): Promise<Ledger | undefined> {
   });
 }
 
-export async function load(): Promise<Ledger> {
-  const db = await openDB();
-  try {
-    const stored = await readState(db);
-    if (stored && Number.isSafeInteger(stored.customer) && Number.isSafeInteger(stored.merchant) && Array.isArray(stored.txns)) return stored;
-    // One-time migration from the first prototype's localStorage ledger.
-    let migrated = fresh();
-    try {
-      const old = localStorage.getItem(LEGACY_KEY);
-      if (old) {
-        const parsed = JSON.parse(old) as Ledger;
-        if (Number.isSafeInteger(parsed.customer) && Number.isSafeInteger(parsed.merchant) && Array.isArray(parsed.txns)) migrated = parsed;
-      }
-    } catch { /* Ignore malformed legacy data and initialize a clean demo wallet. */ }
-    await save(migrated);
-    return migrated;
-  } finally { db.close(); }
-}
-
-export async function save(ledger: Ledger): Promise<void> {
+async function writeLocalState(ledger: Ledger): Promise<void> {
   const db = await openDB();
   try {
     await new Promise<void>((resolve, reject) => {
@@ -68,6 +51,84 @@ export async function save(ledger: Ledger): Promise<void> {
       channel.close();
     }
   } finally { db.close(); }
+}
+
+async function loadLocal(): Promise<Ledger> {
+  const db = await openDB();
+  try {
+    const stored = await readState(db);
+    if (stored && Number.isSafeInteger(stored.customer) && Number.isSafeInteger(stored.merchant) && Array.isArray(stored.txns)) return stored;
+    let migrated = fresh();
+    try {
+      const old = localStorage.getItem(LEGACY_KEY);
+      if (old) {
+        const parsed = JSON.parse(old) as Ledger;
+        if (Number.isSafeInteger(parsed.customer) && Number.isSafeInteger(parsed.merchant) && Array.isArray(parsed.txns)) migrated = parsed;
+      }
+    } catch { /* Ignore malformed legacy data and initialize a clean demo wallet. */ }
+    await writeLocalState(migrated);
+    return migrated;
+  } finally { db.close(); }
+}
+
+async function syncPendingOfflineTxns(local: Ledger): Promise<void> {
+  const pending = local.txns.filter((t) => t.syncStatus === "pending");
+  if (!pending.length) return;
+
+  for (const item of pending) {
+    try {
+      const res = await fetch("/api/ledger/pay", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id: item.id,
+          merchant: item.merchant,
+          paise: item.paise,
+          expires: item.expires,
+        }),
+      });
+      if (res.ok) {
+        item.syncStatus = "synced";
+      }
+    } catch {
+      break;
+    }
+  }
+}
+
+export async function load(): Promise<Ledger> {
+  const local = await loadLocal();
+
+  if (typeof navigator !== "undefined" && !navigator.onLine) {
+    return { ...local, syncMode: "local" };
+  }
+
+  try {
+    await syncPendingOfflineTxns(local);
+    const res = await fetch("/api/ledger", { cache: "no-store" });
+    if (!res.ok) return { ...local, syncMode: "local" };
+    const remote = (await res.json()) as Ledger;
+    if (Number.isSafeInteger(remote.customer) && Number.isSafeInteger(remote.merchant) && Array.isArray(remote.txns)) {
+      const synchronized = { ...remote, syncMode: "synced" as const };
+      await writeLocalState(synchronized);
+      return synchronized;
+    }
+  } catch {
+    // Offline or unreachable: preserve local IndexedDB state.
+  }
+
+  return { ...local, syncMode: "local" };
+}
+
+export async function save(ledger: Ledger): Promise<void> {
+  let next: Ledger = { ...ledger, syncMode: "local" };
+  if (typeof navigator === "undefined" || navigator.onLine) {
+    if (ledger.txns.length === 0 && ledger.customer === 100000 && ledger.merchant === 0) {
+      const response = await fetch("/api/ledger/reset", { method: "POST" }).catch(() => null);
+      if (response?.ok) next = { ...next, syncMode: "synced" };
+    }
+  }
+  await writeLocalState(next);
 }
 
 export function newRequest(paise: number): Request {
@@ -90,8 +151,7 @@ export function parseRequest(text: string): Request {
   return r as Request;
 }
 
-/** Atomic local demo settlement. It is not issuer-backed money or a secure offline-value protocol. */
-export async function pay(r: Request): Promise<Txn> {
+async function payOfflineLocal(r: Request): Promise<Txn> {
   const db = await openDB();
   try {
     return await new Promise<Txn>((resolve, reject) => {
@@ -117,7 +177,7 @@ export async function pay(r: Request): Promise<Txn> {
           return;
         }
         completed = { ...r, at: Date.now(), status: "completed", syncStatus: "pending" };
-        store.put({ customer: ledger.customer - r.paise, merchant: ledger.merchant + r.paise, txns: [completed, ...ledger.txns] }, STATE_KEY);
+        store.put({ customer: ledger.customer - r.paise, merchant: ledger.merchant + r.paise, txns: [completed, ...ledger.txns], syncMode: "local" }, STATE_KEY);
       };
       tx.oncomplete = () => {
         if (completed) {
@@ -133,4 +193,114 @@ export async function pay(r: Request): Promise<Txn> {
       tx.onabort = () => { /* The validation path already rejects with a useful message. */ };
     });
   } finally { db.close(); }
+}
+
+export async function pay(r: Request): Promise<Txn> {
+  if (typeof navigator !== "undefined" && !navigator.onLine) {
+    return payOfflineLocal(r);
+  }
+
+  let res: Response;
+  try {
+    res = await fetch("/api/ledger/pay", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        id: r.id,
+        merchant: r.merchant,
+        paise: r.paise,
+        expires: r.expires,
+      }),
+    });
+  } catch {
+    // Network unreachable: record locally as pending offline payment.
+    return payOfflineLocal(r);
+  }
+
+  const data = (await res.json().catch(() => null)) as {
+    error?: string;
+    txn?: Txn;
+    customer?: number;
+    merchant?: number;
+  } | null;
+
+  if (!res.ok || !data?.txn) {
+    throw new Error(data?.error ?? "Payment could not be completed.");
+  }
+
+  // Sync local IndexedDB snapshot immediately with authoritative server state
+  const local = await loadLocal();
+  const nextTxns = [data.txn, ...local.txns.filter((t) => t.id !== data.txn!.id)];
+  await writeLocalState({
+    customer: Number.isSafeInteger(data.customer) ? (data.customer as number) : local.customer,
+    merchant: Number.isSafeInteger(data.merchant) ? (data.merchant as number) : local.merchant,
+    txns: nextTxns,
+    syncMode: "synced",
+  });
+
+  return data.txn;
+}
+
+export function subscribeLedger(onUpdate: () => void): () => void {
+  let cancelled = false;
+  let cleanupChannel: (() => void) | undefined;
+
+  const handleOnline = () => onUpdate();
+  const handleVisibility = () => {
+    if (document.visibilityState === "visible") onUpdate();
+  };
+  window.addEventListener("online", handleOnline);
+  document.addEventListener("visibilitychange", handleVisibility);
+  // Realtime is the fast path; polling keeps two devices fresh if a Realtime
+  // subscription is unavailable or the browser temporarily drops the channel.
+  const pollId = window.setInterval(() => {
+    if (document.visibilityState === "visible" && navigator.onLine) onUpdate();
+  }, 5000);
+
+  const setupRealtime = async () => {
+    try {
+      const res = await fetch("/api/config");
+      if (!res.ok || cancelled) return;
+      const { url, publishableKey } = (await res.json()) as { url: string; publishableKey: string };
+      if (!url || !publishableKey || cancelled) return;
+
+      const supabase = createClient(url, publishableKey, {
+        auth: { persistSession: false, autoRefreshToken: false },
+      });
+
+      const channel = supabase
+        .channel("offlinepay-shared-sync")
+        .on(
+          "postgres_changes",
+          { event: "*", schema: "public", table: "offlinepay_wallets" },
+          () => onUpdate()
+        )
+        .on(
+          "postgres_changes",
+          { event: "INSERT", schema: "public", table: "offlinepay_transactions" },
+          () => onUpdate()
+        )
+        .subscribe((status) => {
+          if (status === "SUBSCRIBED") {
+            onUpdate();
+          }
+        });
+
+      cleanupChannel = () => {
+        void supabase.removeChannel(channel);
+      };
+    } catch {
+      // Realtime unavailable; focus/online listeners remain active.
+    }
+  };
+
+  void setupRealtime();
+
+  return () => {
+    cancelled = true;
+    window.removeEventListener("online", handleOnline);
+    document.removeEventListener("visibilitychange", handleVisibility);
+    window.clearInterval(pollId);
+    cleanupChannel?.();
+  };
 }
