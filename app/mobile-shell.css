@@ -1,0 +1,26 @@
+/* Compact phone layout on every screen size. Loaded after globals.css. */
+html body { margin: 0; background: #dfe8f4; color: #173b65; overflow-x: hidden; }
+html body .app-shell, html body .login-screen {
+  display: block; width: 100%; max-width: 384px; min-height: 100dvh; margin: 0 auto;
+  background: #f5f8fb; box-shadow: 0 0 40px rgb(16 35 55 / .15); overflow: hidden;
+}
+html body .login-screen { background: #102337; }
+html body .login-panel { width: 100%; min-height: 100dvh; padding: 32px 24px; box-sizing: border-box; }
+html body .sidebar, html body .login-art, html body .app-footer, html body .breadcrumb { display: none; }
+html body .main-area { margin: 0; width: 100%; padding: 0 0 calc(84px + env(safe-area-inset-bottom)); }
+html body .topbar { position: sticky; top: 0; z-index: 5; margin: 0; padding: 12px 16px; background: #073b80; color: #fff; justify-content: flex-end; }
+html body .content-wrap { padding: 16px; margin: 0; max-width: none; }
+html body .welcome-row { display: block; }
+html body .welcome-row h1, html body .page-heading h1 { font-size: 22px; line-height: 1.25; }
+html body .balance-card, html body .wallet-large { background: linear-gradient(135deg, #073b80, #0755a3); color: #fff; border-radius: 16px; padding: 18px; }
+html body .balance-value { font-size: 32px; }
+html body .quick-actions, html body .stat-row { display: grid; grid-template-columns: 1fr; gap: 10px; }
+html body .mobile-nav {
+  display: flex; position: fixed; bottom: 0; left: 50%; right: auto; transform: translateX(-50%);
+  width: 100%; max-width: 384px; box-sizing: border-box; z-index: 10; margin: 0; border-radius: 0;
+  padding: 8px 8px calc(8px + env(safe-area-inset-bottom)); background: #fff; border-top: 1px solid #dfe8f4;
+}
+html body .mobile-nav-item { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 4px; font-size: 11px; color: #8291a2; background: none; border: 0; }
+html body .mobile-nav-item.active { color: #0755a3; font-weight: 600; }
+html body .mobile-nav-item svg { width: 20px; height: 20px; }
+html body button:focus-visible { outline: 2px solid #08b5d8; outline-offset: 2px; }
