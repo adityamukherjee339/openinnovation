@@ -8,7 +8,8 @@ export async function POST() {
     if (error) throw new Error(error.message);
     return NextResponse.json(data);
   } catch (err) {
-    console.error("POST /api/ledger/reset error:", (err as Error).message);
-    return NextResponse.json({ error: "Could not reset demo wallet." }, { status: 500 });
+    const message = err instanceof Error ? err.message : "Unknown Supabase reset error.";
+    console.error("POST /api/ledger/reset error:", message);
+    return NextResponse.json({ error: message }, { status: 500 });
   }
 }
