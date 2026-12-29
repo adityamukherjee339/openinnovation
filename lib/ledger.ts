@@ -28,6 +28,21 @@ function openDB(): Promise<IDBDatabase> {
   });
 }
 
+async function syncPendingIncomingReceipts(local: Ledger): Promise<void> {
+  for (const receipt of local.incomingReceipts ?? []) {
+    try {
+      const res = await fetch("/api/ledger/receipts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: receipt.id, merchant: receipt.merchant, paise: receipt.paise, at: receipt.at }),
+      });
+      if (!res.ok) break;
+    } catch {
+      break;
+    }
+  }
+}
+
 export function createPaymentReceipt(txn: Txn): IncomingReceipt {
   return { v: 1, kind: "offlinepay-receipt", id: txn.id, merchant: txn.merchant, paise: txn.paise, at: txn.at, status: "pending" };
 }
@@ -141,6 +156,7 @@ async function loadLedger(): Promise<Ledger> {
 
   try {
     await syncPendingOfflineTxns(local);
+    await syncPendingIncomingReceipts(local);
     const res = await fetch("/api/ledger", { cache: "no-store" });
     if (!res.ok) return { ...local, syncMode: "local" };
     const remote = (await res.json()) as Ledger;
@@ -149,7 +165,11 @@ async function loadLedger(): Promise<Ledger> {
       // saved while the request was in flight is not overwritten by an old snapshot.
       const latestLocal = await loadLocal();
       const verifiedTxns = new Map(remote.txns.map((item) => [item.id, item]));
-      const incomingReceipts = (latestLocal.incomingReceipts ?? []).map((item) => {
+      const serverReceipts = Array.isArray(remote.incomingReceipts) ? remote.incomingReceipts : [];
+      const allReceipts = new Map<string, IncomingReceipt>();
+      for (const item of latestLocal.incomingReceipts ?? []) allReceipts.set(item.id, item);
+      for (const item of serverReceipts) allReceipts.set(item.id, item);
+      const incomingReceipts = [...allReceipts.values()].map((item) => {
         const match = verifiedTxns.get(item.id);
         const verified = !!match && match.merchant === item.merchant && match.paise === item.paise;
         return { ...item, status: verified ? "verified" as const : "pending" as const };

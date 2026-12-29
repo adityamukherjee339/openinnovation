@@ -558,6 +558,22 @@ CREATE TABLE IF NOT EXISTS public.offlinepay_transactions (
 CREATE INDEX IF NOT EXISTS idx_offlinepay_txns_created
   ON public.offlinepay_transactions(created_at DESC);
 
+-- Merchant-uploaded offline receipt claims. These are unverified and MUST NOT
+-- affect spendable wallet balances until a trusted settlement proof exists.
+CREATE TABLE IF NOT EXISTS public.offlinepay_incoming_claims (
+  id text PRIMARY KEY CHECK (id ~ '^[a-f0-9]{32}$'),
+  merchant text NOT NULL CHECK (merchant = 'Gupta Store'),
+  paise bigint NOT NULL CHECK (paise BETWEEN 100 AND 100000000),
+  paid_at bigint NOT NULL,
+  status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'verified')),
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_offlinepay_incoming_claims_created
+  ON public.offlinepay_incoming_claims(created_at DESC);
+
+ALTER TABLE public.offlinepay_incoming_claims ENABLE ROW LEVEL SECURITY;
+
 -- 3. Append-only double-entry ledger
 CREATE TABLE IF NOT EXISTS public.offlinepay_ledger_entries (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
