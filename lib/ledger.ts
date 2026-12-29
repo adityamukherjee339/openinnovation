@@ -122,7 +122,17 @@ async function syncPendingOfflineTxns(local: Ledger): Promise<void> {
   }
 }
 
-export async function load(): Promise<Ledger> {
+let loadInFlight: Promise<Ledger> | null = null;
+
+export function load(): Promise<Ledger> {
+  if (loadInFlight) return loadInFlight;
+  loadInFlight = loadLedger().finally(() => {
+    loadInFlight = null;
+  });
+  return loadInFlight;
+}
+
+async function loadLedger(): Promise<Ledger> {
   const local = await loadLocal();
 
   if (typeof navigator !== "undefined" && !navigator.onLine) {
@@ -135,14 +145,34 @@ export async function load(): Promise<Ledger> {
     if (!res.ok) return { ...local, syncMode: "local" };
     const remote = (await res.json()) as Ledger;
     if (Number.isSafeInteger(remote.customer) && Number.isSafeInteger(remote.merchant) && Array.isArray(remote.txns)) {
+      // Re-read IndexedDB after the network request so a receipt or offline payment
+      // saved while the request was in flight is not overwritten by an old snapshot.
+      const latestLocal = await loadLocal();
       const verifiedTxns = new Map(remote.txns.map((item) => [item.id, item]));
-      const incomingReceipts = (local.incomingReceipts ?? []).map((item) => {
+      const incomingReceipts = (latestLocal.incomingReceipts ?? []).map((item) => {
         const match = verifiedTxns.get(item.id);
-        const verified = !!match && match.merchant === item.merchant && match.paise === item.paise && match.at === item.at;
+        const verified = !!match && match.merchant === item.merchant && match.paise === item.paise;
         return { ...item, status: verified ? "verified" as const : "pending" as const };
       });
-      const synchronized = { ...remote, incomingReceipts, syncMode: "synced" as const };
-      await writeLocalState(synchronized);
+      // Never discard a local payment that the server has not acknowledged.
+      const pendingTxns = latestLocal.txns.filter((item) =>
+        item.syncStatus === "pending" && !verifiedTxns.has(item.id)
+      );
+      const synchronized: Ledger = {
+        ...remote,
+        ...(pendingTxns.length ? {
+          customer: latestLocal.customer,
+          merchant: latestLocal.merchant,
+        } : {}),
+        txns: [...pendingTxns, ...remote.txns],
+        incomingReceipts,
+        syncMode: pendingTxns.length ? "local" : "synced",
+      };
+      // Avoid broadcasting an unchanged snapshot: the page listens to this channel
+      // and would otherwise trigger another load indefinitely.
+      if (JSON.stringify(latestLocal) !== JSON.stringify(synchronized)) {
+        await writeLocalState(synchronized);
+      }
       return synchronized;
     }
   } catch {
@@ -283,6 +313,7 @@ export async function pay(r: Request): Promise<Txn> {
     customer: Number.isSafeInteger(data.customer) ? (data.customer as number) : local.customer,
     merchant: Number.isSafeInteger(data.merchant) ? (data.merchant as number) : local.merchant,
     txns: nextTxns,
+    incomingReceipts: local.incomingReceipts ?? [],
     syncMode: "synced",
   });
 
