@@ -684,8 +684,8 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
 BEGIN
-  DELETE FROM public.offlinepay_ledger_entries;
-  DELETE FROM public.offlinepay_transactions;
+  DELETE FROM public.offlinepay_ledger_entries WHERE id IS NOT NULL;
+  DELETE FROM public.offlinepay_transactions WHERE id IS NOT NULL;
   UPDATE public.offlinepay_wallets SET balance_paise = 100000, updated_at = now() WHERE account_id = 'customer';
   UPDATE public.offlinepay_wallets SET balance_paise = 0, updated_at = now() WHERE account_id = 'merchant';
   RETURN jsonb_build_object('customer', 100000, 'merchant', 0);

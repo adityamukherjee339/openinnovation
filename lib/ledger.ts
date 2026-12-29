@@ -3,7 +3,8 @@ import { createClient } from "@supabase/supabase-js";
 export type Role = "customer" | "merchant";
 export type Request = { v: 1; id: string; merchant: string; paise: number; expires: number };
 export type Txn = Request & { at: number; status: "completed"; syncStatus: "pending" | "synced" };
-export type Ledger = { customer: number; merchant: number; txns: Txn[]; syncMode?: "synced" | "local" };
+export type IncomingReceipt = { v: 1; kind: "offlinepay-receipt"; id: string; merchant: string; paise: number; at: number; status: "pending" | "verified" };
+export type Ledger = { customer: number; merchant: number; txns: Txn[]; incomingReceipts?: IncomingReceipt[]; syncMode?: "synced" | "local" };
 
 const DB_NAME = "offlinepay-local";
 const DB_VERSION = 1;
@@ -25,6 +26,31 @@ function openDB(): Promise<IDBDatabase> {
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error ?? new Error("Could not open local wallet storage."));
   });
+}
+
+export function createPaymentReceipt(txn: Txn): IncomingReceipt {
+  return { v: 1, kind: "offlinepay-receipt", id: txn.id, merchant: txn.merchant, paise: txn.paise, at: txn.at, status: "pending" };
+}
+
+export function parsePaymentReceipt(text: string): IncomingReceipt {
+  let raw: unknown;
+  try { raw = JSON.parse(text); } catch { throw new Error("This is not an OfflinePay payment confirmation QR."); }
+  if (!raw || typeof raw !== "object") throw new Error("This payment confirmation is invalid.");
+  const r = raw as Partial<IncomingReceipt>;
+  if (r.v !== 1 || r.kind !== "offlinepay-receipt" || typeof r.id !== "string" || !/^[a-f0-9]{32}$/.test(r.id) ||
+      typeof r.merchant !== "string" || r.merchant.trim().length < 2 || r.merchant.length > 80 ||
+      !Number.isSafeInteger(r.paise) || (r.paise as number) < 100 || (r.paise as number) > 100000000 ||
+      !Number.isSafeInteger(r.at) || (r.at as number) > Date.now() + 60_000 || Date.now() - (r.at as number) > 24 * 60 * 60_000) {
+    throw new Error("This payment confirmation is invalid or too old.");
+  }
+  return { v: 1, kind: "offlinepay-receipt", id: r.id, merchant: r.merchant, paise: r.paise as number, at: r.at as number, status: "pending" };
+}
+
+export async function saveIncomingReceipt(receipt: IncomingReceipt): Promise<void> {
+  const local = await loadLocal();
+  const existing = local.incomingReceipts ?? [];
+  if (existing.some((item) => item.id === receipt.id)) throw new Error("Duplicate confirmation rejected: this payment is already recorded on this device.");
+  await writeLocalState({ ...local, incomingReceipts: [receipt, ...existing], syncMode: "local" });
 }
 
 function readState(db: IDBDatabase): Promise<Ledger | undefined> {
@@ -109,7 +135,13 @@ export async function load(): Promise<Ledger> {
     if (!res.ok) return { ...local, syncMode: "local" };
     const remote = (await res.json()) as Ledger;
     if (Number.isSafeInteger(remote.customer) && Number.isSafeInteger(remote.merchant) && Array.isArray(remote.txns)) {
-      const synchronized = { ...remote, syncMode: "synced" as const };
+      const verifiedTxns = new Map(remote.txns.map((item) => [item.id, item]));
+      const incomingReceipts = (local.incomingReceipts ?? []).map((item) => {
+        const match = verifiedTxns.get(item.id);
+        const verified = !!match && match.merchant === item.merchant && match.paise === item.paise && match.at === item.at;
+        return { ...item, status: verified ? "verified" as const : "pending" as const };
+      });
+      const synchronized = { ...remote, incomingReceipts, syncMode: "synced" as const };
       await writeLocalState(synchronized);
       return synchronized;
     }
