@@ -126,7 +126,31 @@ export default function App() {
 
   const accept = useCallback(async (raw: string) => {
     try {
-      if (role === "merchant") {
+      // Read the persisted role as well as React state. This avoids routing a
+      // receipt through parseRequest if the scanner callback runs during a
+      // role-state transition or was retained by the scanner component.
+      const storedRole = typeof window !== "undefined" ? sessionStorage.getItem("role") : null;
+      const activeRole: Role | null =
+        storedRole === "customer" || storedRole === "merchant" ? storedRole : role;
+
+      // Route by the QR's own protocol marker first. A confirmation QR is
+      // never a payment request, regardless of which scanner callback receives it.
+      let isPaymentReceipt = false;
+      try {
+        const payload: unknown = JSON.parse(raw);
+        isPaymentReceipt =
+          !!payload &&
+          typeof payload === "object" &&
+          "kind" in payload &&
+          payload.kind === "offlinepay-receipt";
+      } catch {
+        // Let the appropriate parser provide the user-facing invalid-QR message.
+      }
+
+      if (isPaymentReceipt) {
+        if (activeRole !== "merchant") {
+          throw new Error("This is a customer payment confirmation. Open the merchant account to scan it.");
+        }
         const receipt = parsePaymentReceipt(raw);
         if (receipt.merchant !== "Gupta Store") throw new Error("This confirmation is for a different merchant.");
         await saveIncomingReceipt(receipt);
@@ -135,6 +159,11 @@ export default function App() {
         setStep("receive");
         return;
       }
+
+      if (activeRole === "merchant") {
+        throw new Error("This is not a customer payment confirmation QR. Ask the customer to show the confirmation QR from their payment success screen.");
+      }
+
       const parsed = parseRequest(raw);
       setRequest(parsed);
       setMessage("");
