@@ -3,7 +3,17 @@ import { createClient } from "@supabase/supabase-js";
 export type Role = "customer" | "merchant";
 export type Request = { v: 1; id: string; merchant: string; paise: number; expires: number };
 export type Txn = Request & { at: number; status: "completed"; syncStatus: "pending" | "synced" };
-export type IncomingReceipt = { v: 1; kind: "offlinepay-receipt"; id: string; merchant: string; paise: number; at: number; status: "pending" | "verified" };
+export type IncomingReceipt = {
+  v: 1;
+  kind: "offlinepay-receipt";
+  id: string;
+  merchant: string;
+  paise: number;
+  at: number;
+  status: "pending" | "verified";
+  storageState?: "local" | "server";
+  uploadError?: string;
+};
 export type Ledger = { customer: number; merchant: number; txns: Txn[]; incomingReceipts?: IncomingReceipt[]; syncMode?: "synced" | "local" };
 
 const DB_NAME = "offlinepay-local";
@@ -28,8 +38,12 @@ function openDB(): Promise<IDBDatabase> {
   });
 }
 
-async function syncPendingIncomingReceipts(local: Ledger): Promise<Set<string>> {
+async function syncPendingIncomingReceipts(local: Ledger): Promise<{
+  uploadedIds: Set<string>;
+  rejectedErrors: Map<string, string>;
+}> {
   const uploadedIds = new Set<string>();
+  const rejectedErrors = new Map<string, string>();
   for (const receipt of local.incomingReceipts ?? []) {
     try {
       const res = await fetch("/api/ledger/receipts", {
@@ -39,7 +53,9 @@ async function syncPendingIncomingReceipts(local: Ledger): Promise<Set<string>> 
       });
       const result = await res.json().catch(() => null) as { saved?: boolean; error?: string } | null;
       if (!res.ok || result?.saved !== true) {
-        console.warn("Offline receipt upload rejected:", receipt.id, res.status, result?.error ?? "Receipt upload failed.");
+        const errMsg = result?.error ?? `Receipt upload failed (HTTP ${res.status}).`;
+        console.warn("Offline receipt upload rejected:", receipt.id, res.status, errMsg);
+        rejectedErrors.set(receipt.id, errMsg);
         // A malformed/expired receipt must not block later valid receipts.
         // Stop only for server failures; transient connectivity is handled below.
         if (res.status >= 500) break;
@@ -53,7 +69,7 @@ async function syncPendingIncomingReceipts(local: Ledger): Promise<Set<string>> 
       break;
     }
   }
-  return uploadedIds;
+  return { uploadedIds, rejectedErrors };
 }
 
 export function createPaymentReceipt(txn: Txn): IncomingReceipt {
@@ -71,7 +87,7 @@ export function parsePaymentReceipt(text: string): IncomingReceipt {
       !Number.isSafeInteger(r.at) || (r.at as number) > Date.now() + 5 * 60_000 || Date.now() - (r.at as number) > 24 * 60 * 60_000) {
     throw new Error("This payment confirmation is invalid or too old.");
   }
-  return { v: 1, kind: "offlinepay-receipt", id: r.id, merchant: r.merchant, paise: r.paise as number, at: r.at as number, status: "pending" };
+  return { v: 1, kind: "offlinepay-receipt", id: r.id, merchant: r.merchant, paise: r.paise as number, at: r.at as number, status: "pending", storageState: "local" };
 }
 
 export async function saveIncomingReceipt(receipt: IncomingReceipt, knownIds: Set<string> = new Set()): Promise<void> {
@@ -80,7 +96,9 @@ export async function saveIncomingReceipt(receipt: IncomingReceipt, knownIds: Se
   if (knownIds.has(receipt.id) || existing.some((item) => item.id === receipt.id) || local.txns.some((item) => item.id === receipt.id)) {
     throw new Error("Duplicate confirmation rejected: this payment is already recorded.");
   }
-  await writeLocalState({ ...local, incomingReceipts: [receipt, ...existing], syncMode: "local" });
+  const localReceipt: IncomingReceipt = { ...receipt, storageState: "local" };
+  delete localReceipt.uploadError;
+  await writeLocalState({ ...local, incomingReceipts: [localReceipt, ...existing], syncMode: "local" });
 }
 
 function readState(db: IDBDatabase): Promise<Ledger | undefined> {
@@ -183,14 +201,30 @@ async function loadLedger(): Promise<Ledger> {
 
   try {
     await syncPendingOfflineTxns(local);
-    const uploadedReceiptIds = await syncPendingIncomingReceipts(local);
+    const { uploadedIds: uploadedReceiptIds, rejectedErrors } = await syncPendingIncomingReceipts(local);
     // Persist the server acknowledgement immediately. A later GET failure must
     // not cause already-uploaded receipts to remain queued in IndexedDB.
     let afterUpload = await loadLocal();
-    if (uploadedReceiptIds.size > 0) {
-      const remaining = (afterUpload.incomingReceipts ?? []).filter((item) => !uploadedReceiptIds.has(item.id));
-      if (remaining.length !== (afterUpload.incomingReceipts ?? []).length) {
-        afterUpload = { ...afterUpload, incomingReceipts: remaining };
+    if (uploadedReceiptIds.size > 0 || rejectedErrors.size > 0) {
+      let localChanged = false;
+      const nextReceipts = (afterUpload.incomingReceipts ?? [])
+        .filter((item) => {
+          if (uploadedReceiptIds.has(item.id)) {
+            localChanged = true;
+            return false;
+          }
+          return true;
+        })
+        .map((item) => {
+          const err = rejectedErrors.get(item.id);
+          if (err && item.uploadError !== err) {
+            localChanged = true;
+            return { ...item, uploadError: err };
+          }
+          return item;
+        });
+      if (localChanged) {
+        afterUpload = { ...afterUpload, incomingReceipts: nextReceipts };
         await writeLocalState(afterUpload);
       }
     }
@@ -209,12 +243,19 @@ async function loadLedger(): Promise<Ledger> {
       // the server has the claim, the server copy is the durable source of truth.
       const unuploadedLocalReceipts = (latestLocal.incomingReceipts ?? []).filter((item) => !serverReceiptIds.has(item.id));
       const allReceipts = new Map<string, IncomingReceipt>();
-      for (const item of serverReceipts) allReceipts.set(item.id, item);
+      // Keep newly queued local scans visible ahead of older server claims.
       for (const item of unuploadedLocalReceipts) allReceipts.set(item.id, item);
+      for (const item of serverReceipts) allReceipts.set(item.id, item);
       const incomingReceipts = [...allReceipts.values()].map((item) => {
         const match = verifiedTxns.get(item.id);
-        const verified = !!match && match.merchant === item.merchant && match.paise === item.paise;
-        return { ...item, status: verified ? "verified" as const : "pending" as const };
+        const verified =
+          item.status === "verified" ||
+          (!!match && match.merchant === item.merchant && match.paise === item.paise);
+        return {
+          ...item,
+          status: verified ? "verified" as const : "pending" as const,
+          storageState: serverReceiptIds.has(item.id) ? "server" as const : "local" as const,
+        };
       });
       // Never discard a local payment that the server has not acknowledged.
       const pendingTxns = latestLocal.txns.filter((item) =>
@@ -321,7 +362,13 @@ async function payOfflineLocal(r: Request): Promise<Txn> {
           return;
         }
         completed = { ...r, at: Date.now(), status: "completed", syncStatus: "pending" };
-        store.put({ customer: ledger.customer - r.paise, merchant: ledger.merchant + r.paise, txns: [completed, ...ledger.txns], syncMode: "local" }, STATE_KEY);
+        store.put({
+          customer: ledger.customer - r.paise,
+          merchant: ledger.merchant + r.paise,
+          txns: [completed, ...ledger.txns],
+          incomingReceipts: ledger.incomingReceipts ?? [],
+          syncMode: "local",
+        }, STATE_KEY);
       };
       tx.oncomplete = () => {
         if (completed) {
