@@ -10,7 +10,7 @@ export async function POST(request: Request) {
     if (!body || typeof body.id !== "string" || !/^[a-f0-9]{32}$/.test(body.id) ||
         body.merchant !== "Gupta Store" || !Number.isSafeInteger(body.paise) ||
         (body.paise as number) < 100 || (body.paise as number) > 100000000 ||
-        !Number.isSafeInteger(body.at) || (body.at as number) > Date.now() + 60000 ||
+        !Number.isSafeInteger(body.at) || (body.at as number) > Date.now() + 5 * 60 * 1000 ||
         Date.now() - (body.at as number) > 24 * 60 * 60 * 1000) {
       return NextResponse.json({ error: "This offline receipt is invalid." }, { status: 400 });
     }
@@ -30,12 +30,24 @@ export async function POST(request: Request) {
       id: body.id, merchant: body.merchant, paise: body.paise, paid_at: body.at, status: "pending",
     });
     if (error) {
-      if (error.code === "23505") return NextResponse.json({ saved: true, duplicate: true, status: "pending" });
+      if (error.code === "23505") {
+        const { data: duplicate, error: duplicateReadError } = await supabase
+          .from("offlinepay_incoming_claims")
+          .select("id, merchant, paise, paid_at, status")
+          .eq("id", body.id)
+          .maybeSingle();
+        if (duplicateReadError) throw duplicateReadError;
+        if (!duplicate || duplicate.merchant !== body.merchant || Number(duplicate.paise) !== body.paise || Number(duplicate.paid_at) !== body.at) {
+          return NextResponse.json({ error: "This receipt ID was already used with different details." }, { status: 409 });
+        }
+        return NextResponse.json({ saved: true, duplicate: true, status: duplicate.status });
+      }
       throw error;
     }
     return NextResponse.json({ saved: true, duplicate: false, status: "pending" });
   } catch (error) {
-    console.error("POST /api/ledger/receipts error:", (error as Error).message);
+    const supabaseError = error as { code?: string; message?: string };
+    console.error("POST /api/ledger/receipts error:", supabaseError.code ?? "UNKNOWN", supabaseError.message ?? "Unknown error");
     return NextResponse.json({ error: "Could not save the pending offline receipt." }, { status: 500 });
   }
 }

@@ -674,6 +674,12 @@ BEGIN
     (p_id, 'customer', 'debit', p_paise),
     (p_id, 'merchant', 'credit', p_paise);
 
+  -- Reconcile a previously uploaded claim only after the matching payment has
+  -- been atomically settled into the shared wallet ledger.
+  UPDATE public.offlinepay_incoming_claims
+  SET status = 'verified'
+  WHERE id = p_id AND merchant = p_merchant AND paise = p_paise;
+
   RETURN jsonb_build_object(
     'idempotent', false,
     'txn', jsonb_build_object(
@@ -702,6 +708,7 @@ AS $$
 BEGIN
   DELETE FROM public.offlinepay_ledger_entries WHERE id IS NOT NULL;
   DELETE FROM public.offlinepay_transactions WHERE id IS NOT NULL;
+  DELETE FROM public.offlinepay_incoming_claims WHERE id IS NOT NULL;
   UPDATE public.offlinepay_wallets SET balance_paise = 100000, updated_at = now() WHERE account_id = 'customer';
   UPDATE public.offlinepay_wallets SET balance_paise = 0, updated_at = now() WHERE account_id = 'merchant';
   RETURN jsonb_build_object('customer', 100000, 'merchant', 0);

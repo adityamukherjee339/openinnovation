@@ -37,12 +37,19 @@ async function syncPendingIncomingReceipts(local: Ledger): Promise<Set<string>> 
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ id: receipt.id, merchant: receipt.merchant, paise: receipt.paise, at: receipt.at }),
       });
-      const result = await res.json().catch(() => null) as { saved?: boolean } | null;
-      if (!res.ok || result?.saved !== true) break;
+      const result = await res.json().catch(() => null) as { saved?: boolean; error?: string } | null;
+      if (!res.ok || result?.saved !== true) {
+        console.warn("Offline receipt upload rejected:", receipt.id, res.status, result?.error ?? "Receipt upload failed.");
+        // A malformed/expired receipt must not block later valid receipts.
+        // Stop only for server failures; transient connectivity is handled below.
+        if (res.status >= 500) break;
+        continue;
+      }
       // A successful insert or idempotent duplicate response is the server's
       // acknowledgement that this receipt is durable outside IndexedDB.
       uploadedIds.add(receipt.id);
-    } catch {
+    } catch (error) {
+      console.warn("Offline receipt upload could not reach the server:", receipt.id, error);
       break;
     }
   }
@@ -61,16 +68,18 @@ export function parsePaymentReceipt(text: string): IncomingReceipt {
   if (r.v !== 1 || r.kind !== "offlinepay-receipt" || typeof r.id !== "string" || !/^[a-f0-9]{32}$/.test(r.id) ||
       typeof r.merchant !== "string" || r.merchant.trim().length < 2 || r.merchant.length > 80 ||
       !Number.isSafeInteger(r.paise) || (r.paise as number) < 100 || (r.paise as number) > 100000000 ||
-      !Number.isSafeInteger(r.at) || (r.at as number) > Date.now() + 60_000 || Date.now() - (r.at as number) > 24 * 60 * 60_000) {
+      !Number.isSafeInteger(r.at) || (r.at as number) > Date.now() + 5 * 60_000 || Date.now() - (r.at as number) > 24 * 60 * 60_000) {
     throw new Error("This payment confirmation is invalid or too old.");
   }
   return { v: 1, kind: "offlinepay-receipt", id: r.id, merchant: r.merchant, paise: r.paise as number, at: r.at as number, status: "pending" };
 }
 
-export async function saveIncomingReceipt(receipt: IncomingReceipt): Promise<void> {
+export async function saveIncomingReceipt(receipt: IncomingReceipt, knownIds: Set<string> = new Set()): Promise<void> {
   const local = await loadLocal();
   const existing = local.incomingReceipts ?? [];
-  if (existing.some((item) => item.id === receipt.id)) throw new Error("Duplicate confirmation rejected: this payment is already recorded on this device.");
+  if (knownIds.has(receipt.id) || existing.some((item) => item.id === receipt.id) || local.txns.some((item) => item.id === receipt.id)) {
+    throw new Error("Duplicate confirmation rejected: this payment is already recorded.");
+  }
   await writeLocalState({ ...local, incomingReceipts: [receipt, ...existing], syncMode: "local" });
 }
 
@@ -144,10 +153,21 @@ async function syncPendingOfflineTxns(local: Ledger): Promise<void> {
 }
 
 let loadInFlight: Promise<Ledger> | null = null;
+let loadQueued = false;
 
 export function load(): Promise<Ledger> {
-  if (loadInFlight) return loadInFlight;
-  loadInFlight = loadLedger().finally(() => {
+  if (loadInFlight) {
+    loadQueued = true;
+    return loadInFlight;
+  }
+  loadInFlight = (async () => {
+    let result = await loadLedger();
+    while (loadQueued) {
+      loadQueued = false;
+      result = await loadLedger();
+    }
+    return result;
+  })().finally(() => {
     loadInFlight = null;
   });
   return loadInFlight;
@@ -155,6 +175,7 @@ export function load(): Promise<Ledger> {
 
 async function loadLedger(): Promise<Ledger> {
   const local = await loadLocal();
+  let latestAvailable = local;
 
   if (typeof navigator !== "undefined" && !navigator.onLine) {
     return { ...local, syncMode: "local" };
@@ -163,8 +184,19 @@ async function loadLedger(): Promise<Ledger> {
   try {
     await syncPendingOfflineTxns(local);
     const uploadedReceiptIds = await syncPendingIncomingReceipts(local);
+    // Persist the server acknowledgement immediately. A later GET failure must
+    // not cause already-uploaded receipts to remain queued in IndexedDB.
+    let afterUpload = await loadLocal();
+    if (uploadedReceiptIds.size > 0) {
+      const remaining = (afterUpload.incomingReceipts ?? []).filter((item) => !uploadedReceiptIds.has(item.id));
+      if (remaining.length !== (afterUpload.incomingReceipts ?? []).length) {
+        afterUpload = { ...afterUpload, incomingReceipts: remaining };
+        await writeLocalState(afterUpload);
+      }
+    }
+    latestAvailable = afterUpload;
     const res = await fetch("/api/ledger", { cache: "no-store" });
-    if (!res.ok) return { ...local, syncMode: "local" };
+    if (!res.ok) return { ...afterUpload, syncMode: "local" };
     const remote = (await res.json()) as Ledger;
     if (Number.isSafeInteger(remote.customer) && Number.isSafeInteger(remote.merchant) && Array.isArray(remote.txns)) {
       // Re-read IndexedDB after the network request so a receipt or offline payment
@@ -175,9 +207,7 @@ async function loadLedger(): Promise<Ledger> {
       const serverReceiptIds = new Set(serverReceipts.map((item) => item.id));
       // Keep only claims not yet acknowledged by Supabase in IndexedDB. Once
       // the server has the claim, the server copy is the durable source of truth.
-      const unuploadedLocalReceipts = (latestLocal.incomingReceipts ?? []).filter(
-        (item) => !serverReceiptIds.has(item.id) && !uploadedReceiptIds.has(item.id)
-      );
+      const unuploadedLocalReceipts = (latestLocal.incomingReceipts ?? []).filter((item) => !serverReceiptIds.has(item.id));
       const allReceipts = new Map<string, IncomingReceipt>();
       for (const item of serverReceipts) allReceipts.set(item.id, item);
       for (const item of unuploadedLocalReceipts) allReceipts.set(item.id, item);
@@ -192,10 +222,9 @@ async function loadLedger(): Promise<Ledger> {
       );
       const synchronized: Ledger = {
         ...remote,
-        ...(pendingTxns.length ? {
-          customer: latestLocal.customer,
-          merchant: latestLocal.merchant,
-        } : {}),
+        // A stale local customer transaction must never freeze the merchant's
+        // server-authoritative balance on a shared browser.
+        ...(pendingTxns.length ? { customer: latestLocal.customer } : {}),
         txns: [...pendingTxns, ...remote.txns],
         incomingReceipts,
         syncMode: pendingTxns.length || unuploadedLocalReceipts.length ? "local" : "synced",
@@ -216,7 +245,7 @@ async function loadLedger(): Promise<Ledger> {
     // Offline or unreachable: preserve local IndexedDB state.
   }
 
-  return { ...local, syncMode: "local" };
+  return { ...latestAvailable, syncMode: "local" };
 }
 
 export async function save(ledger: Ledger): Promise<void> {

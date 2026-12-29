@@ -153,7 +153,11 @@ export default function App() {
         }
         const receipt = parsePaymentReceipt(raw);
         if (receipt.merchant !== "Gupta Store") throw new Error("This confirmation is for a different merchant.");
-        await saveIncomingReceipt(receipt);
+        const knownReceiptIds = new Set([
+          ...(ledger.incomingReceipts ?? []).map((item) => item.id),
+          ...ledger.txns.map((item) => item.id),
+        ]);
+        await saveIncomingReceipt(receipt, knownReceiptIds);
         setLedger(await load());
         setMessage("Offline receipt saved. It uploads automatically when this merchant device is online and remains unverified until independently confirmed.");
         setStep("receive");

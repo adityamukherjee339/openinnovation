@@ -16,8 +16,34 @@ export async function GET() {
 
     if (wErr) throw new Error(wErr.message);
     if (tErr) throw new Error(tErr.message);
-    // Preserve the existing ledger until the additive claims-table migration is run.
-    if (rErr && rErr.code !== "42P01" && rErr.code !== "PGRST205") throw new Error(rErr.message);
+    // Do not mask a missing claims-table migration as a healthy empty ledger.
+    if (rErr) throw new Error(`Incoming claims query failed (${rErr.code ?? "unknown"}): ${rErr.message}`);
+
+    // Reconcile claim status by exact transaction IDs, not only the newest 100
+    // activity rows. This keeps older legitimate claims verified indefinitely.
+    const claimIds = (receipts ?? []).map((row) => row.id as string);
+    const verifiedIds = new Set<string>();
+    if (claimIds.length) {
+      const { data: matchingTxns, error: matchError } = await supabase
+        .from("offlinepay_transactions")
+        .select("id, merchant, paise")
+        .in("id", claimIds);
+      if (matchError) throw new Error(`Claim reconciliation failed (${matchError.code ?? "unknown"}): ${matchError.message}`);
+      const claimsById = new Map((receipts ?? []).map((row) => [row.id as string, row]));
+      for (const txn of matchingTxns ?? []) {
+        const claim = claimsById.get(txn.id as string);
+        if (claim && txn.merchant === claim.merchant && Number(txn.paise) === Number(claim.paise)) {
+          verifiedIds.add(txn.id as string);
+        }
+      }
+      if (verifiedIds.size) {
+        const { error: updateError } = await supabase
+          .from("offlinepay_incoming_claims")
+          .update({ status: "verified" })
+          .in("id", [...verifiedIds]);
+        if (updateError) throw new Error(`Claim status update failed (${updateError.code ?? "unknown"}): ${updateError.message}`);
+      }
+    }
 
     const customer = Number(
       wallets?.find((w) => w.account_id === "customer")?.balance_paise ?? 100000
@@ -44,7 +70,7 @@ export async function GET() {
       merchant: row.merchant as string,
       paise: Number(row.paise),
       at: Number(row.paid_at),
-      status: row.status as "pending" | "verified",
+      status: verifiedIds.has(row.id as string) || row.status === "verified" ? "verified" : "pending",
     }));
 
     return NextResponse.json({ customer, merchant, txns: formattedTxns, incomingReceipts });
