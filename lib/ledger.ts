@@ -28,7 +28,8 @@ function openDB(): Promise<IDBDatabase> {
   });
 }
 
-async function syncPendingIncomingReceipts(local: Ledger): Promise<void> {
+async function syncPendingIncomingReceipts(local: Ledger): Promise<Set<string>> {
+  const uploadedIds = new Set<string>();
   for (const receipt of local.incomingReceipts ?? []) {
     try {
       const res = await fetch("/api/ledger/receipts", {
@@ -36,11 +37,16 @@ async function syncPendingIncomingReceipts(local: Ledger): Promise<void> {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ id: receipt.id, merchant: receipt.merchant, paise: receipt.paise, at: receipt.at }),
       });
-      if (!res.ok) break;
+      const result = await res.json().catch(() => null) as { saved?: boolean } | null;
+      if (!res.ok || result?.saved !== true) break;
+      // A successful insert or idempotent duplicate response is the server's
+      // acknowledgement that this receipt is durable outside IndexedDB.
+      uploadedIds.add(receipt.id);
     } catch {
       break;
     }
   }
+  return uploadedIds;
 }
 
 export function createPaymentReceipt(txn: Txn): IncomingReceipt {
@@ -156,7 +162,7 @@ async function loadLedger(): Promise<Ledger> {
 
   try {
     await syncPendingOfflineTxns(local);
-    await syncPendingIncomingReceipts(local);
+    const uploadedReceiptIds = await syncPendingIncomingReceipts(local);
     const res = await fetch("/api/ledger", { cache: "no-store" });
     if (!res.ok) return { ...local, syncMode: "local" };
     const remote = (await res.json()) as Ledger;
@@ -166,9 +172,15 @@ async function loadLedger(): Promise<Ledger> {
       const latestLocal = await loadLocal();
       const verifiedTxns = new Map(remote.txns.map((item) => [item.id, item]));
       const serverReceipts = Array.isArray(remote.incomingReceipts) ? remote.incomingReceipts : [];
+      const serverReceiptIds = new Set(serverReceipts.map((item) => item.id));
+      // Keep only claims not yet acknowledged by Supabase in IndexedDB. Once
+      // the server has the claim, the server copy is the durable source of truth.
+      const unuploadedLocalReceipts = (latestLocal.incomingReceipts ?? []).filter(
+        (item) => !serverReceiptIds.has(item.id) && !uploadedReceiptIds.has(item.id)
+      );
       const allReceipts = new Map<string, IncomingReceipt>();
-      for (const item of latestLocal.incomingReceipts ?? []) allReceipts.set(item.id, item);
       for (const item of serverReceipts) allReceipts.set(item.id, item);
+      for (const item of unuploadedLocalReceipts) allReceipts.set(item.id, item);
       const incomingReceipts = [...allReceipts.values()].map((item) => {
         const match = verifiedTxns.get(item.id);
         const verified = !!match && match.merchant === item.merchant && match.paise === item.paise;
@@ -186,12 +198,17 @@ async function loadLedger(): Promise<Ledger> {
         } : {}),
         txns: [...pendingTxns, ...remote.txns],
         incomingReceipts,
-        syncMode: pendingTxns.length ? "local" : "synced",
+        syncMode: pendingTxns.length || unuploadedLocalReceipts.length ? "local" : "synced",
       };
       // Avoid broadcasting an unchanged snapshot: the page listens to this channel
       // and would otherwise trigger another load indefinitely.
-      if (JSON.stringify(latestLocal) !== JSON.stringify(synchronized)) {
-        await writeLocalState(synchronized);
+      const localCache: Ledger = {
+        ...synchronized,
+        // Server-acknowledged receipts are no longer duplicated in IndexedDB.
+        incomingReceipts: unuploadedLocalReceipts,
+      };
+      if (JSON.stringify(latestLocal) !== JSON.stringify(localCache)) {
+        await writeLocalState(localCache);
       }
       return synchronized;
     }
@@ -377,6 +394,11 @@ export function subscribeLedger(onUpdate: () => void): () => void {
         .on(
           "postgres_changes",
           { event: "INSERT", schema: "public", table: "offlinepay_transactions" },
+          () => onUpdate()
+        )
+        .on(
+          "postgres_changes",
+          { event: "*", schema: "public", table: "offlinepay_incoming_claims" },
           () => onUpdate()
         )
         .subscribe((status) => {
